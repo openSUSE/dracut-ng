@@ -33,6 +33,12 @@ else
     }
 fi
 
+# Checks if this system was booted through a BLS entry and ESP UUID is set
+is_bls() {
+    [ -f /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ] \
+        && [ -f /sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]
+}
+
 # Checks if a systemd-based UKI is running and ESP UUID is set
 is_uki() {
     [ -f /sys/firmware/efi/efivars/StubFeatures-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ] \
@@ -42,7 +48,7 @@ is_uki() {
 mount_boot() {
     boot=$(getarg boot=)
 
-    if is_uki && [ -z "$boot" ]; then
+    if [ -z "$boot" ] && { is_uki || is_bls; }; then
         # efivar file has 4 bytes header and contain UCS-2 data. Note, 'cat' is required
         # as sys/firmware/efi/efivars/ files are 'special' and don't allow 'seeking'.
         # shellcheck disable=SC2002
@@ -247,6 +253,28 @@ fips_load_crypto() {
     rmmod tcrypt
 }
 
+# Convert the BLS entry file name to its ID by stripping the .conf suffix
+# and optional boot counter.
+bls_entry_to_id() {
+    printf "%s" "$1" | sed -E 's/(\+[0-9]+(-[0-9]+)?)?\.conf$//'
+}
+
+# Find the path to the BLS entry in given directory with given ID
+find_bls_entry() {
+    local dir="$1"
+    local id="$2"
+    local entrypath
+    id="$(bls_entry_to_id "$id")"
+    for entrypath in "$dir"/*; do
+        if [ -f "${entrypath}" ] && [ "$(bls_entry_to_id "${entrypath##*/}")" = "${id}" ]; then
+            printf "%s" "$entrypath"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
 do_fips() {
     KERNEL=$(uname -r)
     #FIXME: "lib64" might be wrong, but (for now) it's vital only for s390x => good enough
@@ -267,6 +295,7 @@ do_fips() {
             # This is a UKI
             do_uki_check || return 1
         else
+            local bls=""
             BOOT_IMAGE="$(getarg BOOT_IMAGE)"
 
             # On s390x, BOOT_IMAGE isn't a path but an integer representing the
@@ -282,6 +311,22 @@ do_fips() {
                         BOOT_IMAGE=$(grep ^linux "${bls}" | cut -d' ' -f2)
                     fi
                 fi
+            fi
+
+            # If booted through BLS, get the kernel path from the selected entry
+            if [ -z "${BOOT_IMAGE}" ] && is_bls; then
+                local bls_entry_selected
+                # Can't seek, see above.
+                # shellcheck disable=SC2002
+                bls_entry_selected="$(cat /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | tail -c +5 | tr -d '\0')"
+                if ! bls="$(find_bls_entry "/boot/loader/entries" "${bls_entry_selected}")"; then
+                    warn "Failed to find BLS entry for ${bls_entry_selected}"
+                    return 1
+                fi
+            fi
+
+            if [ -e "${bls}" ]; then
+                BOOT_IMAGE="$(grep ^linux "${bls}" | sed 's/linux *//')"
             fi
 
             # Trim off any leading GRUB boot device (e.g. ($root) )
