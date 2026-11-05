@@ -261,6 +261,8 @@ fi
 /sbin/initqueue --onetime modprobe -b -q nvme_core
 /sbin/initqueue --onetime modprobe -b -q nvme_fabrics
 
+mkdir -p /etc/nvme
+
 parse_nvmf_discover() {
     traddr="none"
     trtype="none"
